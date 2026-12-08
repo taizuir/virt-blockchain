@@ -5,11 +5,11 @@ use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::ed25519::signature::Result;
 use std::mem::take;
 
-struct Node {
-    id: u32,
-    addr: String,
-    chain: Blockchain,
-    peers: Vec<String>,
+pub struct Node {
+    pub id: u32,
+    pub addr: String,
+    pub chain: Blockchain,
+    pub peers: Vec<String>,
 }
 impl Node {
     pub fn new(id: u32, addr: String, difficulty: usize) -> Node {
