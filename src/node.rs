@@ -1,8 +1,6 @@
-use crate::Blockchain;
-use crate::message::Message::{self, Chain, GetChain, NewBlock, NewTransaction};
+use crate::message::Message;
 use crate::wallet::Transaction;
-use ed25519_dalek::VerifyingKey;
-use ed25519_dalek::ed25519::signature::Result;
+use crate::{Block, Blockchain};
 use std::mem::take;
 
 pub struct Node {
@@ -41,6 +39,13 @@ impl Node {
         self.peers.push(addr);
         true
     }
+    // le bloc est-il cohérent tout seul (hash, preuve de travail, signatures) ?
+    // évite de demander la chaîne à chaque bloc trafiqué
+    fn block_is_well_formed(&self, b: &Block) -> bool {
+        b.hash == b.calculate_hash()
+            && b.hash.starts_with(&"0".repeat(self.chain.difficulty))
+            && b.data.iter().all(|t| t.verify())
+    }
     pub fn handle_message(&mut self, msg: Message, from: &str) -> Vec<(String, Message)> {
         let others: Vec<String> = self
             .peers
@@ -59,11 +64,15 @@ impl Node {
                     .collect()
             }
             Message::NewBlock(b) => {
-                let behind = b.index > self.chain.access_last().index + 1;
+                let last = self.chain.access_last();
+                // bloc plus loin que nous, ou de même hauteur suivante mais sur
+                // une autre branche (prev_hash différent) : fourche possible
+                let other_branch = b.index > last.index + 1
+                    || (b.index == last.index + 1 && b.prev_hash != last.hash);
                 self.chain.chain.push(b.clone());
                 if !self.chain.is_valid() {
                     self.chain.chain.pop();
-                    return if behind {
+                    return if other_branch && self.block_is_well_formed(&b) {
                         vec![(from.to_string(), Message::GetChain)]
                     } else {
                         vec![]
@@ -508,6 +517,70 @@ mod tests {
         }
         node.handle_message(Message::Chain(other.chain.chain.clone()), &addr(7002));
         assert_eq!(node.blockchain_len(), 1);
+    }
+
+    // deux nœuds de même hauteur sur deux branches différentes
+    fn forked_pair() -> (Node, Node) {
+        let (a, b) = (Wallet::new(), Wallet::new());
+        let mut x = node_with_peers(1, 7001, &[7002]);
+        let mut y = node_with_peers(2, 7002, &[7001]);
+        assert!(x.submit_transaction(signed_tx(&a, &b, 1, 0)));
+        x.mine();
+        assert!(y.submit_transaction(signed_tx(&b, &a, 2, 0)));
+        y.mine();
+        assert_ne!(x.chain.access_last().hash, y.chain.access_last().hash);
+        (x, y)
+    }
+
+    #[test]
+    fn next_block_of_another_branch_triggers_a_get_chain() {
+        let (mut x, mut y) = forked_pair();
+        y.mine();
+        let tip = y.chain.access_last().clone();
+        assert_eq!(tip.index, x.chain.access_last().index + 1);
+        let out = x.handle_message(Message::NewBlock(tip), &addr(7002));
+        assert_eq!(out, vec![(addr(7002), Message::GetChain)]);
+        assert_eq!(x.blockchain_len(), 2);
+    }
+
+    #[test]
+    fn fork_is_resolved_through_messages() {
+        let (mut x, mut y) = forked_pair();
+        y.mine();
+        let mut inbox_x = vec![(addr(7002), Message::NewBlock(y.chain.access_last().clone()))];
+        // on fait circuler les messages jusqu'à ce que plus personne n'écrive
+        for _ in 0..10 {
+            let mut inbox_y = vec![];
+            for (from, m) in inbox_x.drain(..) {
+                for (dest, reply) in x.handle_message(m, &from) {
+                    assert_eq!(dest, addr(7002));
+                    inbox_y.push((addr(7001), reply));
+                }
+            }
+            for (from, m) in inbox_y {
+                for (dest, reply) in y.handle_message(m, &from) {
+                    assert_eq!(dest, addr(7001));
+                    inbox_x.push((addr(7002), reply));
+                }
+            }
+            if inbox_x.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(x.chain.chain, y.chain.chain);
+        assert!(x.is_chain_valid());
+    }
+
+    #[test]
+    fn tampered_block_of_another_branch_does_not_trigger_a_get_chain() {
+        let (mut x, mut y) = forked_pair();
+        y.mine();
+        let mut tip = y.chain.access_last().clone();
+        tip.nonce += 1;
+        assert!(
+            x.handle_message(Message::NewBlock(tip), &addr(7002))
+                .is_empty()
+        );
     }
 
     #[test]
